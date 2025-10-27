@@ -257,20 +257,20 @@ if [[ $show_status -eq 1 ]]; then
         if [[ $use_float -eq 1 ]]; then
             awk "BEGIN {print $remaining / 3600}"
         else
-            awk "BEGIN {printf \"%d\", $remaining / 3600}"
+            awk "BEGIN {printf \"%d\\n\", $remaining / 3600}"
         fi
     elif [[ $use_minutes -eq 1 ]]; then
         if [[ $use_float -eq 1 ]]; then
             awk "BEGIN {print $remaining / 60}"
         else
-            awk "BEGIN {printf \"%d\", $remaining / 60}"
+            awk "BEGIN {printf \"%d\\n\", $remaining / 60}"
         fi
     else
         # Default: seconds
         if [[ $use_float -eq 1 ]]; then
             echo "$remaining"
         else
-            awk "BEGIN {printf \"%d\", $remaining}"
+            awk "BEGIN {printf \"%d\\n\", $remaining}"
         fi
     fi
     
