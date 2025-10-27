@@ -1,0 +1,281 @@
+#!/bin/bash
+
+progname="gtimer"
+
+# Defaults
+use_uid=1
+use_sid=0
+timer_name="default"
+duration=""
+start_sleep=""
+verbose=0
+action="check"  # check, new, refresh
+show_status=0
+use_float=0
+use_minutes=0
+use_hours=0
+use_hms=0
+
+# Read environment variables
+timer_prefix="${GTIMER_PFX:-}"
+[[ -n "${GTIMER_UID+x}" ]] && use_uid="$GTIMER_UID"
+
+show_usage() {
+    cat <<EOF
+Usage: $progname [OPTIONS] [DURATION]
+
+A timer utility that persists state in /tmp, allowing multiple processes
+to check if time remains. By default, timers are per-user to avoid conflicts.
+
+DURATION           Duration without flag (e.g., $progname 10s)
+  -d, -t, --dur      Duration (e.g., 10s, 1.5m, 2h, 90)
+  -n, --name         Timer name (default: "default")
+  -s, --start-sleep  Sleep before starting timer
+  
+  --new              Create a new timer (resets if exists)
+  --refresh          Reset/restart an existing timer
+  
+  --status, --st     Show time remaining in seconds
+  --min              Show time remaining in minutes (implies --status)
+  --hours            Show time remaining in hours (implies --status)
+  --hms              Show time in HH:MM:SS format (implies --status)
+  --float            Use floating point for time display
+  
+  -U, --no-user      Don't include UID in timer name (global timer)
+  --sid              Include session ID in timer name
+  
+  -v, --verbose      Debug output to stderr
+  -h, --help         Show this help
+
+ENVIRONMENT:
+  GTIMER_PFX         Prefix for timer names (e.g., "myproject")
+  GTIMER_UID         Set to 0 to disable UID in names by default
+
+TIMER NAMING:
+  Default: /tmp/timer_\${UID}_\${GTIMER_PFX}_\${name}
+  With --no-user: /tmp/timer_\${GTIMER_PFX}_\${name}
+  With --sid: adds _\${sid} to the name
+
+EXAMPLES:
+  # Basic loop - runs for 5 minutes
+  while $progname 5m; do echo "work..."; sleep 10; done
+  
+  # Named timer with project prefix
+  export GTIMER_PFX="workout"
+  $progname --new -n exercises 45m
+  
+  # Check timer from another process (e.g., cron)
+  */1 * * * * [ $progname -n exercises ] && notify-send "Time's up!"
+  
+  # Check remaining time
+  $progname --status -n exercises          # seconds (int)
+  $progname --st --float -n exercises      # seconds (float)
+  $progname --min -n exercises             # minutes
+  $progname --hms -n exercises             # HH:MM:SS
+  $progname --hms --float -n exercises     # HH:MM:SS.ffffff
+  
+  # Refresh/extend a running timer
+  $progname --refresh -n exercises 45m
+  
+  # Global timer (shared across users)
+  $progname --no-user -n system_maintenance 2h
+
+EXIT STATUS:
+  0    Timer is running (time remains)
+  1    Timer expired or doesn't exist
+EOF
+}
+
+# No args or help requested
+if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then
+    show_usage
+    exit 1
+fi
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -n|--name) timer_name="$2"; shift 2;;
+        -d|-t|--dur) duration="$2"; shift 2;;
+        -s|--start-sleep) start_sleep="$2"; shift 2;;
+        -U|--no-user) use_uid=0; shift;;
+        --sid) use_sid=1; shift;;
+        --new|--refresh) action="${1#--}"; shift;;
+        --status|--st|--stat) show_status=1; shift;;
+        --float) use_float=1; shift;;
+        --min) show_status=1; use_minutes=1; shift;;
+        --hours) show_status=1; use_hours=1; shift;;
+        --hms) show_status=1; use_hms=1; shift;;
+        -v|--verbose) verbose=1; shift;;
+        -h|--help) show_usage; exit 0;;
+        *)
+            # Positional duration
+            if [[ -z "$duration" && "$1" =~ ^[0-9.]+[smh]?$ ]]; then
+                duration="$1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+# Build timer filename
+timer_file="/tmp/timer"
+[[ $use_uid -eq 1 ]] && timer_file="${timer_file}_${UID}"
+[[ -n "$timer_prefix" ]] && timer_file="${timer_file}_${timer_prefix}"
+timer_file="${timer_file}_${timer_name}"
+[[ $use_sid -eq 1 ]] && timer_file="${timer_file}_$(ps -o sid= -p $$)"
+
+[[ $verbose -eq 1 ]] && echo "[$progname] file: $timer_file" >&2
+
+# Handle --new and --refresh actions
+if [[ "$action" == "new" || "$action" == "refresh" ]]; then
+    if [[ -z "$duration" ]]; then
+        echo "$progname: error: --${action} requires a duration" >&2
+        exit 1
+    fi
+    
+    # Remove existing timer file
+    if [[ -f "$timer_file" ]]; then
+        [[ $verbose -eq 1 ]] && echo "[$progname] removing existing timer" >&2
+        rm -f "$timer_file"
+    fi
+fi
+
+# Parse duration to seconds if provided
+if [[ -n "$duration" ]]; then
+    val="${duration%%[smh]*}"
+    unit="${duration##*[0-9.]}"
+    
+    case "$unit" in
+        s|"") seconds="$val";;
+        m) seconds=$(awk "BEGIN {print $val * 60}");;
+        h) seconds=$(awk "BEGIN {print $val * 3600}");;
+        *) echo "$progname: error: invalid duration unit '$unit'" >&2; exit 1;;
+    esac
+    
+    # Parse start sleep if provided
+    start_sleep_seconds=0
+    if [[ -n "$start_sleep" ]]; then
+        sval="${start_sleep%%[smh]*}"
+        sunit="${start_sleep##*[0-9.]}"
+        case "$sunit" in
+            s|"") start_sleep_seconds="$sval";;
+            m) start_sleep_seconds=$(awk "BEGIN {print $sval * 60}");;
+            h) start_sleep_seconds=$(awk "BEGIN {print $sval * 3600}");;
+            *) echo "$progname: error: invalid start-sleep unit '$sunit'" >&2; exit 1;;
+        esac
+    fi
+fi
+
+# If file doesn't exist and we need to create it
+if [[ ! -f "$timer_file" ]]; then
+    if [[ -z "$duration" ]]; then
+        # No timer exists and no duration to create one
+        [[ $verbose -eq 1 ]] && echo "[$progname] timer doesn't exist - exiting with 1" >&2
+        exit 1
+    fi
+    
+    [[ $verbose -eq 1 ]] && echo "[$progname] creating new timer, duration=${seconds}s, start_sleep=${start_sleep_seconds}s" >&2
+    
+    # Sleep first if requested
+    if (( $(awk "BEGIN {print ($start_sleep_seconds > 0)}") )); then
+        [[ $verbose -eq 1 ]] && echo "[$progname] sleeping ${start_sleep_seconds}s before starting" >&2
+        sleep "$start_sleep_seconds"
+    fi
+    
+    # Store both start time and duration in the file
+    date +%s.%N > "$timer_file"
+    echo "$seconds" >> "$timer_file"
+    [[ $verbose -eq 1 ]] && echo "[$progname] started at $(head -1 "$timer_file")" >&2
+    
+    # After duration, mark as EXPIRED and schedule cleanup
+    (
+        sleep $(awk "BEGIN {print $seconds}")
+        echo "EXPIRED" > "$timer_file" 2>/dev/null
+        sleep 1
+        rm -f "$timer_file"
+    ) &
+    disown
+fi
+
+# Read timer state
+timer_data=$(cat "$timer_file" 2>/dev/null)
+timer_state=$(echo "$timer_data" | head -1)
+timer_duration=$(echo "$timer_data" | sed -n '2p')
+
+[[ $verbose -eq 1 ]] && echo "[$progname] state: ${timer_state:-<missing>}" >&2
+
+# If it says EXPIRED, we're done
+if [[ "$timer_state" == "EXPIRED" ]]; then
+    [[ $verbose -eq 1 ]] && echo "[$progname] EXPIRED - exiting with 1" >&2
+    exit 1
+fi
+
+# If file is gone (cleanup happened), we're done
+if [[ -z "$timer_state" ]]; then
+    [[ $verbose -eq 1 ]] && echo "[$progname] file missing - exiting with 1" >&2
+    exit 1
+fi
+
+# Calculate elapsed and remaining time
+now=$(date +%s.%N)
+elapsed=$(awk "BEGIN {print $now - $timer_state}")
+remaining=$(awk "BEGIN {print $timer_duration - $elapsed}")
+
+# Display verbose info
+if [[ $verbose -eq 1 ]]; then
+    if [[ $use_float -eq 1 ]]; then
+        echo "[$progname] elapsed=${elapsed}s / ${timer_duration}s, remaining=${remaining}s" >&2
+    else
+        elapsed_int=$(awk "BEGIN {printf \"%d\", $elapsed}")
+        remaining_int=$(awk "BEGIN {printf \"%d\", $remaining}")
+        echo "[$progname] elapsed=${elapsed_int}s / ${timer_duration}s, remaining=${remaining_int}s" >&2
+    fi
+fi
+
+# Handle status display
+if [[ $show_status -eq 1 ]]; then
+    if [[ $use_hms -eq 1 ]]; then
+        # Convert to HH:MM:SS format
+        if [[ $use_float -eq 1 ]]; then
+            awk -v rem="$remaining" 'BEGIN {
+                h = int(rem / 3600)
+                m = int((rem % 3600) / 60)
+                s = rem % 60
+                printf "%02d:%02d:%09.6f\n", h, m, s
+            }'
+        else
+            awk -v rem="$remaining" 'BEGIN {
+                rem = int(rem)
+                h = int(rem / 3600)
+                m = int((rem % 3600) / 60)
+                s = rem % 60
+                printf "%02d:%02d:%02d\n", h, m, s
+            }'
+        fi
+    elif [[ $use_hours -eq 1 ]]; then
+        if [[ $use_float -eq 1 ]]; then
+            awk "BEGIN {print $remaining / 3600}"
+        else
+            awk "BEGIN {printf \"%d\", $remaining / 3600}"
+        fi
+    elif [[ $use_minutes -eq 1 ]]; then
+        if [[ $use_float -eq 1 ]]; then
+            awk "BEGIN {print $remaining / 60}"
+        else
+            awk "BEGIN {printf \"%d\", $remaining / 60}"
+        fi
+    else
+        # Default: seconds
+        if [[ $use_float -eq 1 ]]; then
+            echo "$remaining"
+        else
+            awk "BEGIN {printf \"%d\", $remaining}"
+        fi
+    fi
+    
+    # Status display doesn't affect exit code - still check if timer is valid
+fi
+
+# Check if time has elapsed
+awk "BEGIN {exit !($remaining > 0)}"
